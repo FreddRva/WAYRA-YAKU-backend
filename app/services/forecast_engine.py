@@ -62,7 +62,7 @@ class HistoricalForecastEngine:
             df["doy"] = dt_index.dayofyear
             df["date"] = dt_index.date
 
-            # Agregado diario del histórico real de Cachi-Apacheta
+            # Agregado diario del histórico real de Cachi-Apacheta (12 variables)
             daily = df.groupby("date").agg(
                 month=("month", "first"),
                 doy=("doy", "first"),
@@ -76,6 +76,9 @@ class HistoricalForecastEngine:
                 tds_mean=("tds", "mean"),
                 ph_mean=("ph", "mean"),
                 caudal_mean=("caudal", "mean"),
+                aire_max=("aire", "max"),
+                sed_mean=("sedimento", "mean"),
+                temp_liq_min=("temp_liquido", "min"),
             ).reset_index(drop=True)
 
             # En history.csv, aguaAnalogico >= 220 indica precipitación horaria real (> 0.4 mm/h)
@@ -108,6 +111,9 @@ class HistoricalForecastEngine:
                     "prob_lluvia": float(sub["es_lluvia"].mean() * 100.0),
                     "prob_helada": float(sub["es_helada"].mean() * 100.0),
                     "turb_cruda": float(sub["turb_mean"].mean()),
+                    "aire_max": float(sub["aire_max"].mean()),
+                    "sed_mean": float(sub["sed_mean"].mean()),
+                    "temp_liq_min": float(sub["temp_liq_min"].mean()),
                 }
 
             self._loaded = True
@@ -193,11 +199,14 @@ class HistoricalForecastEngine:
             tds_act = float(np.mean([r.tds for r in recientes]))
             caudal_act = float(np.mean([r.caudal for r in recientes]))
             temp_liq_act = float(np.mean([r.temp_liquido for r in recientes]))
+            uv_act = float(np.mean([r.aire for r in recientes]))
+            sed_act = float(np.mean([r.sedimento for r in recientes]))
             anomalias_recientes = sum(1 for r in rows[-200:] if r.is_anomaly)
         else:
             temp_act, hum_act, pres_act = 14.0, 65.0, 732.0
             lluvia_act, suelo_act = 1500.0, 2100.0
             turb_act, ph_act, tds_act, caudal_act, temp_liq_act = 2.2, 7.15, 150.0, 17.8, 14.0
+            uv_act, sed_act = 520.0, 7.0
             anomalias_recientes = 0
 
         # Pendientes inter-diarias reales si hay >= 2 días en BD
@@ -274,17 +283,22 @@ class HistoricalForecastEngine:
                 95.0,
             ))
 
-            # Predicción de turbidez en salida de Fase 02 (filtración):
-            # Parte de la turbidez real filtrada y añade carga esperada si hay probabilidad de lluvia o tendencia al alza
+            # Predicción de Fase 02 (filtración) y Fase 03 (post-filtración y entorno)
             carga_lluvia_ntu = max(0.0, (prob_lluvia - 45.0) / 50.0) * 1.6
             turb_est = round(_clamp(turb_act + tend_turb_dia * min(offset, 4) * 0.35 + carga_lluvia_ntu, 0.8, 18.0), 1)
             ph_est = round(_clamp(ph_act - (0.08 if prob_lluvia >= 65 else 0.0), 6.2, 8.6), 2)
             tds_est = round(_clamp(tds_act + (18.0 if prob_lluvia >= 65 else 0.0), 60.0, 1200.0), 0)
+            caudal_est = round(_clamp(caudal_act + tend_caudal_dia * min(offset, 4) * 0.35 + (0.6 if prob_lluvia >= 70 else -0.2 * (offset / 7.0)), 4.0, 26.0), 1)
+
+            temp_agua_est = round(_clamp(temp_liq_act + (t_min - est_act["temp_min_prom"]) * 0.15 - (0.3 if prob_helada >= 35 else 0.0), 1.5, 28.0), 1)
+            uv_base = float(h_d.get("aire_max", 1200.0))
+            uv_est = round(_clamp(uv_act * peso_actual + uv_base * (1.0 - peso_actual) * (0.75 if prob_lluvia >= 65 else 1.05), 100.0, 3900.0))
+            sed_est = round(_clamp(sed_act + (4.5 if prob_lluvia >= 65 else 1.0) * (offset / 7.0), 2.0, 120.0), 1)
 
             if turb_est > 5.0:
                 riesgo_dia = "critico"
                 estado_filtro = "Retrolavado requerido"
-            elif t_min <= 0.5:
+            elif t_min <= 0.5 or temp_agua_est <= 4.0:
                 riesgo_dia = "critico"
                 estado_filtro = "Resguardo por helada"
             elif turb_est > 3.6 or prob_lluvia >= 65:
@@ -308,6 +322,10 @@ class HistoricalForecastEngine:
                 "turbidez_est": turb_est,
                 "ph_est": ph_est,
                 "tds_est": int(tds_est),
+                "caudal_est": caudal_est,
+                "temp_agua_est": temp_agua_est,
+                "uv_est": int(uv_est),
+                "sedimento_est": sed_est,
                 "riesgo": riesgo_dia,
                 "estado_filtro": estado_filtro,
             })
@@ -389,6 +407,27 @@ class HistoricalForecastEngine:
             f"(riesgo helada: {'ALTO' if max_helada_7d >= 55 else 'MODERADO' if max_helada_7d >= 30 else 'BAJO'})."
         )
 
+        # Resumen de Fase 03 (Post-Filtración y Entorno a 7 días)
+        min_temp_agua_7d = min(d["temp_agua_est"] for d in pronostico_dias)
+        max_uv_7d = max(d["uv_est"] for d in pronostico_dias)
+        max_sed_7d = max(d["sedimento_est"] for d in pronostico_dias)
+        tend_presion_txt = "En descenso (ráfagas)" if tend_pres_dia <= -0.6 else "Estable" if abs(tend_pres_dia) < 0.6 else "En ascenso (calma)"
+        nivel_post = (
+            "critico" if min_temp_agua_7d <= 4.0 or max_sed_7d > 50
+            else "preventivo" if min_temp_agua_7d <= 7.0 or max_uv_7d > 3000 or max_sed_7d > 25 or tend_pres_dia <= -0.6
+            else "optimo"
+        )
+        if nivel_post == "optimo":
+            resumen_post = (
+                f"Agua tratada estable (~{min_temp_agua_7d} °C mín.), presión {pres_act:.1f} hPa ({tend_presion_txt.lower()}), "
+                f"UV máx. {max_uv_7d} ADC y caseta limpia (≤ {max_sed_7d} PPM)."
+            )
+        else:
+            resumen_post = (
+                f"Vigilar salida y reservorio: temp. agua mín. {min_temp_agua_7d} °C, UV hasta {max_uv_7d} ADC "
+                f"y aire/sedimento hasta {max_sed_7d} PPM ({tend_presion_txt.lower()})."
+            )
+
         return {
             "generado_en": ahora.isoformat(),
             "base_historica": {
@@ -404,6 +443,7 @@ class HistoricalForecastEngine:
                 "ph_proyectado": manana["ph_est"],
                 "tds_proyectado": manana["tds_est"],
                 "caudal_actual": round(caudal_act, 1),
+                "caudal_proyectado": manana["caudal_est"],
                 "dias_para_retrolavado": dias_retrolavado,
                 "resumen": resumen_filtracion,
             },
@@ -416,7 +456,18 @@ class HistoricalForecastEngine:
                 "temp_min_7d": min_temp_7d,
                 "prob_helada_max_7d": max_helada_7d,
                 "temp_agua_actual": round(temp_liq_act, 1),
+                "humedad_actual": round(hum_act, 0),
+                "suelo_actual": round(suelo_act, 0),
                 "resumen": resumen_clima_72h,
+            },
+            "post_filtracion_7d": {
+                "nivel": nivel_post,
+                "temp_agua_min_7d": min_temp_agua_7d,
+                "presion_actual": round(pres_act, 1),
+                "tendencia_presion": tend_presion_txt,
+                "uv_max_7d": max_uv_7d,
+                "sedimento_max_7d": max_sed_7d,
+                "resumen": resumen_post,
             },
             "estacional": {
                 "nivel": nivel_estacional,
