@@ -5,15 +5,19 @@ import sys
 
 try:
     db = SessionLocal()
-    
-    # 1. Supervisor
+
+    analizador = db.query(User).filter(User.username == "analizador").first()
+    if not analizador:
+        analizador = User(username="analizador", password_hash=get_password_hash("analizador123"), role="analizador")
+        db.add(analizador)
+        print("Analizador created")
+
     sup = db.query(User).filter(User.username == "supervisor").first()
     if not sup:
-        sup = User(username="supervisor", password_hash=get_password_hash("admin123"), role="supervisor")
+        sup = User(username="supervisor", password_hash=get_password_hash("admin123"), role="analizador")
         db.add(sup)
         print("Supervisor created")
     
-    # 2. Mantenimiento
     mant = db.query(User).filter(User.username == "mantenimiento").first()
     if not mant:
         mant = User(username="mantenimiento", password_hash=get_password_hash("mantenimiento123"), role="mantenimiento")

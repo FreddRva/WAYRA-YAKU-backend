@@ -1,4 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 from app.database.session import get_db
 from app.database.models import TelemetryRecord
@@ -80,13 +83,44 @@ def get_latest_telemetry(db: Session = Depends(get_db)):
         "anomalous_sensors": record.anomalous_sensors.split(",") if record.anomalous_sensors else []
     }
 
+def _adelgazar(records: list, paso_seg: int) -> list:
+    """Conserva un registro cada `paso_seg` segundos (lista ascendente). Con 0 no adelgaza."""
+    if paso_seg <= 0 or not records:
+        return records
+    kept = [records[0]]
+    for r in records[1:]:
+        if (r.timestamp - kept[-1].timestamp).total_seconds() >= paso_seg:
+            kept.append(r)
+    return kept
+
+
+def _registros_recientes(db: Session, limit: int, horas: Optional[float], paso_seg: int) -> list:
+    """Registros en orden ascendente. Sin `horas` se mantiene el comportamiento original (últimos N)."""
+    query = db.query(TelemetryRecord)
+    if horas is None:
+        return list(reversed(query.order_by(TelemetryRecord.timestamp.desc()).limit(limit).all()))
+    desde = datetime.now(timezone.utc) - timedelta(hours=horas)
+    rows = query.filter(TelemetryRecord.timestamp >= desde).order_by(TelemetryRecord.timestamp.asc()).all()
+    return _adelgazar(rows, paso_seg)[-limit:]
+
+
 @router.get("/api/telemetry/history")
-def get_telemetry_history(limit: int = 50, db: Session = Depends(get_db)):
-    """Retorna los registros históricos recientes para inicializar los gráficos del frontend"""
-    records = db.query(TelemetryRecord).order_by(TelemetryRecord.timestamp.desc()).limit(limit).all()
+def get_telemetry_history(
+    limit: int = Query(50, ge=1, le=20000),
+    horas: Optional[float] = Query(None, gt=0, le=48),
+    paso_seg: int = Query(0, ge=0, le=3600),
+    db: Session = Depends(get_db),
+):
+    """Historial para gráficas y bitácora.
+
+    - `limit`: máximo de registros devueltos (por defecto 50, compatible con versiones previas).
+    - `horas`: si se indica, devuelve solo la ventana de las últimas N horas.
+    - `paso_seg`: adelgaza la serie conservando un registro cada N segundos.
+    """
+    records = _registros_recientes(db, limit, horas, paso_seg)
     if not records:
         return []
-    
+
     return [
         {
             "hora": r.timestamp.isoformat() if r.timestamp else None,
@@ -105,7 +139,59 @@ def get_telemetry_history(limit: int = 50, db: Session = Depends(get_db)):
             "temp_liquido": r.temp_liquido,
             "is_anomaly": r.is_anomaly,
             "anomaly_score": r.anomaly_score,
-            "status": r.status_label
+            "status": r.status_label,
+            "anomalous_sensors": r.anomalous_sensors.split(",") if r.anomalous_sensors else []
         }
-        for r in reversed(records)
+        for r in records
     ]
+
+
+@router.post("/api/telemetry/simulate")
+def simulate_telemetry(
+    escenario: str = Query("normal", description="normal | turbidez | ph | hidraulica"),
+    db: Session = Depends(get_db),
+):
+    """Genera e inyecta una trama simulada evaluándola con Isolation Forest + Filtro MAD."""
+    import random
+    base = {
+        "temperatura": round(16.8 + random.uniform(-0.6, 0.6), 1),
+        "humedad": round(63.5 + random.uniform(-2.0, 2.0), 1),
+        "ph": round(7.24 + random.uniform(-0.08, 0.08), 2),
+        "tds": round(142.0 + random.uniform(-6.0, 6.0), 1),
+        "turbidez": round(1.8 + random.uniform(-0.3, 0.3), 2),
+        "aguaAnalogico": round(1690 + random.uniform(-35, 35), 0),
+        "caudal": round(17.8 + random.uniform(-0.5, 0.5), 2),
+        "suelo": round(2180 + random.uniform(-45, 45), 0),
+        "presion": round(732.4 + random.uniform(-0.8, 0.8), 1),
+        "aire": round(520 + random.uniform(-20, 20), 0),
+        "sedimento": round(6.4 + random.uniform(-0.8, 0.8), 1),
+        "temp_liquido": round(14.4 + random.uniform(-0.4, 0.4), 1),
+    }
+    if escenario == "turbidez":
+        base["turbidez"] = round(65.0 + random.uniform(-3.0, 3.0), 2)
+        base["tds"] = round(680.0 + random.uniform(-15.0, 15.0), 1)
+        base["sedimento"] = round(75.0 + random.uniform(-4.0, 4.0), 1)
+        base["caudal"] = round(11.4 + random.uniform(-0.4, 0.4), 2)
+    elif escenario == "ph":
+        base["ph"] = round(4.82 + random.uniform(-0.1, 0.1), 2)
+        base["tds"] = round(565.0 + random.uniform(-12.0, 12.0), 1)
+    elif escenario == "hidraulica":
+        base["caudal"] = round(26.5 + random.uniform(-0.5, 0.5), 2)
+        base["temperatura"] = round(47.2 + random.uniform(-0.7, 0.7), 1)
+        base["temp_liquido"] = round(43.5 + random.uniform(-0.6, 0.6), 1)
+        base["aguaAnalogico"] = round(3800 + random.uniform(-40, 40), 0)
+
+    if not ai_model.is_trained:
+        ai_model.train("history.csv")
+
+    resultado_ia = ai_model.predict_anomaly(base)
+    nuevo_registro = TelemetryRecord(
+        **base,
+        is_anomaly=resultado_ia["is_anomaly"],
+        anomaly_score=resultado_ia["anomaly_score"],
+        status_label=resultado_ia["status"],
+        anomalous_sensors=",".join(resultado_ia["anomalous_sensors"]),
+    )
+    db.add(nuevo_registro)
+    db.commit()
+    return {"status": "success", "escenario": escenario, "data": base, "ai_result": resultado_ia}
