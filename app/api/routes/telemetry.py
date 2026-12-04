@@ -7,6 +7,7 @@ from app.database.session import get_db
 from app.database.models import TelemetryRecord
 from app.schemas.telemetry import TelemetryData
 from app.services.ai_engine import ai_model
+from app.services.forecast_engine import forecast_engine
 
 router = APIRouter(tags=["telemetry"])
 
@@ -144,6 +145,12 @@ def get_telemetry_history(
         }
         for r in records
     ]
+
+
+@router.get("/api/telemetry/forecast")
+def get_telemetry_forecast(db: Session = Depends(get_db)):
+    """Pronóstico operativo multidiario (7 días) y comparativa estacional (mes anterior, actual y siguiente)."""
+    return forecast_engine.generate_forecast(db)
 
 
 @router.post("/api/telemetry/simulate")
